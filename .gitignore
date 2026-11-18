@@ -37,7 +37,8 @@ scripts/tmp/
 core
 *.log
 vgcore.*
-
 # Environment / API keys
 .env
 
+# Generated research reports
+temp/
