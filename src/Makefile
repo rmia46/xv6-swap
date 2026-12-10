@@ -67,6 +67,10 @@ DETFLAGS = -ffile-prefix-map=$(CURDIR)=.
 # Swapping replacement policy: FIFO, CLOCK, ENHANCED_CLOCK, ADAPTIVE_CLOCK, CAR_2Q, FREQ_AGING, DYNAMIC_BIAS, TIMER_AGING (default: ADAPTIVE_CLOCK)
 POLICY ?= ADAPTIVE_CLOCK
 CFLAGS += -DPOLICY_$(POLICY)
+MEM ?= 128M
+ifeq ($(MEM),1G)
+CFLAGS += -DMEM_1G
+endif
 
 CFLAGS += -Wall -Werror -Wno-unknown-attributes -O -fno-omit-frame-pointer -ggdb -gdwarf-2
 CFLAGS += $(DETFLAGS)
@@ -157,6 +161,7 @@ UPROGS=\
 	$U/_dorphan\
 	$U/_sync\
 	$U/_testswap\
+	$U/_test1g\
 	$U/_workload\
 
 fs.img: mkfs/mkfs README $(UPROGS)
@@ -182,7 +187,7 @@ ifndef CPUS
 CPUS := 3
 endif
 
-QEMUOPTS = -machine virt -bios none -kernel $K/kernel -m 128M -smp $(CPUS) -nographic
+QEMUOPTS = -machine virt -bios none -kernel $K/kernel -m $(MEM) -smp $(CPUS) -nographic
 QEMUOPTS += -global virtio-mmio.force-legacy=false
 QEMUOPTS += -drive file=fs.img,if=none,format=raw,id=x0
 QEMUOPTS += -device virtio-blk-device,drive=x0,bus=virtio-mmio-bus.0
