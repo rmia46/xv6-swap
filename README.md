@@ -73,6 +73,27 @@ python3 scripts/evolve_policy.py --provider gemini
 
 ---
 
+## Testing & 1 GB RAM Configuration (`MEM=1G`)
+
+`POLICY` defaults to `ADAPTIVE_CLOCK` in `src/Makefile` and can be combined with `MEM=1G`:
+
+- **Correctness tests (`testswap`, 128 MB RAM)**:
+  ```bash
+  make -C src clean && make -C src POLICY=ADAPTIVE_CLOCK -j4 && make -C src fs.img
+  make -C src qemu   # run: testswap
+  ```
+- **1 GB RAM tests (`test1g`, `MEM=1G`)**:
+  ```bash
+  make -C src clean && make -C src POLICY=AI_GENERATED MEM=1G -j4 && make -C src POLICY=AI_GENERATED MEM=1G fs.img
+  make -C src POLICY=AI_GENERATED MEM=1G qemu   # run: test1g
+  ```
+- **Full 8-policy benchmark suite**:
+  ```bash
+  python3 benchmarks/scripts/run_benchmarks.py
+  ```
+
+---
+
 ## 5. Repository Layout
 
 ```text
