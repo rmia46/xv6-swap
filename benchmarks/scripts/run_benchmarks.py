@@ -26,7 +26,7 @@ SRC_DIR = os.path.join(REPO_ROOT, "src")
 RAW_DIR = os.path.join(REPO_ROOT, "benchmarks", "raw")
 PROCESSED_DIR = os.path.join(REPO_ROOT, "benchmarks", "processed")
 
-POLICIES = ["FIFO", "CLOCK", "ENHANCED_CLOCK", "ADAPTIVE_CLOCK", "CAR_2Q", "FREQ_AGING", "DYNAMIC_BIAS", "TIMER_AGING"]
+POLICIES = ["FIFO", "CLOCK", "ENHANCED_CLOCK", "ADAPTIVE_CLOCK", "CAR_2Q", "FREQ_AGING", "DYNAMIC_BIAS", "TIMER_AGING", "AI_GENERATED"]
 WORKLOADS = ["sequential", "locality", "matrix", "dirty_stress", "phase_change"]
 NUM_TRIALS = 3
 
@@ -40,29 +40,29 @@ def ensure_directories():
     os.makedirs(PROCESSED_DIR, exist_ok=True)
 
 
-def build_xv6(policy):
+def build_xv6(policy, mem="128M"):
     print(f"\n==========================================")
-    print(f"[*] Building xv6 for POLICY={policy}...")
+    print(f"[*] Building xv6 for POLICY={policy} MEM={mem}...")
     print(f"==========================================")
     # Clean first to ensure all object files and fs.img are rebuilt for the policy
     subprocess.run(["make", "-C", SRC_DIR, "clean"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     # Build kernel and fs.img
     subprocess.run(
-        ["make", "-C", SRC_DIR, f"POLICY={policy}", "-j4"],
+        ["make", "-C", SRC_DIR, f"POLICY={policy}", f"MEM={mem}", "-j4"],
         check=True,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
     )
     subprocess.run(
-        ["make", "-C", SRC_DIR, f"POLICY={policy}", "fs.img"],
+        ["make", "-C", SRC_DIR, f"POLICY={policy}", f"MEM={mem}", "fs.img"],
         check=True,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
     )
-    print(f"[+] Build successful for {policy}.")
+    print(f"[+] Build successful for {policy} ({mem}).")
 
 
-def run_workload_trial(policy, workload, trial_num, timeout_sec=20):
+def run_workload_trial(policy, workload, trial_num, timeout_sec=20, mem="128M"):
     master, slave = pty.openpty()
     os.set_blocking(master, False)
 
@@ -71,7 +71,7 @@ def run_workload_trial(policy, workload, trial_num, timeout_sec=20):
         "-machine", "virt",
         "-bios", "none",
         "-kernel", "kernel/kernel",
-        "-m", "128M",
+        "-m", mem,
         "-smp", "3",
         "-nographic",
         "-global", "virtio-mmio.force-legacy=false",
@@ -166,7 +166,15 @@ def main():
     ensure_directories()
     results = {}
 
-    target_policies = [p for p in sys.argv[1:] if p in POLICIES]
+    args = sys.argv[1:]
+    mem = "128M"
+    if "--mem" in args:
+        idx = args.index("--mem")
+        if idx + 1 < len(args):
+            mem = args[idx + 1]
+            args = args[:idx] + args[idx + 2 :]
+
+    target_policies = [p for p in args if p in POLICIES]
     if not target_policies:
         target_policies = POLICIES
 
@@ -174,26 +182,28 @@ def main():
     print("       xv6 Paging & Swapping Subsystem Benchmark Suite          ")
     print(f" Policies:  {', '.join(target_policies)}")
     print(f" Workloads: {', '.join(WORKLOADS)}")
+    print(f" Memory:    {mem}")
     print(f" Trials:    {NUM_TRIALS} per configuration")
     print("================================================================\n")
 
     for policy in target_policies:
-        build_xv6(policy)
+        build_xv6(policy, mem=mem)
         results[policy] = {}
 
         for workload in WORKLOADS:
             print(f"  -> Running {workload} on {policy} ({NUM_TRIALS} trials)...", end="", flush=True)
-            raw_log_path = os.path.join(RAW_DIR, f"{policy}_{workload}.log")
+            prefix = f"{policy}_{mem}_" if mem != "128M" else f"{policy}_"
+            raw_log_path = os.path.join(RAW_DIR, f"{prefix}{workload}.log")
             trial_metrics = []
 
             with open(raw_log_path, "w") as log_file:
-                log_file.write(f"=== Policy: {policy} | Workload: {workload} ===\n")
+                log_file.write(f"=== Policy: {policy} | Memory: {mem} | Workload: {workload} ===\n")
                 log_file.write(f"Date: {time.strftime('%Y-%m-%d %H:%M:%S')}\n\n")
 
                 for trial in range(1, NUM_TRIALS + 1):
                     log_file.write(f"--- TRIAL {trial} ---\n")
                     try:
-                        metrics, raw_text = run_workload_trial(policy, workload, trial)
+                        metrics, raw_text = run_workload_trial(policy, workload, trial, mem=mem)
                         log_file.write(raw_text + "\n\n")
                         trial_metrics.append(metrics)
                     except Exception as e:
@@ -220,7 +230,8 @@ def main():
             )
 
     # 1. Output CSV Table (merge with existing results if available)
-    csv_path = os.path.join(PROCESSED_DIR, "results.csv")
+    suffix = "_1g" if mem == "1G" else ""
+    csv_path = os.path.join(PROCESSED_DIR, f"results{suffix}.csv")
     all_results = {}
     if os.path.exists(csv_path):
         try:
@@ -299,7 +310,7 @@ def main():
                 f.write(",".join(row) + "\n")
 
     # 2. Output Markdown Summary Table
-    md_path = os.path.join(PROCESSED_DIR, "summary.md")
+    md_path = os.path.join(PROCESSED_DIR, f"summary{suffix}.md")
     print(f"[*] Generating Markdown Summary at {md_path}...")
     with open(md_path, "w") as f:
         f.write("# Page Replacement Subsystem Benchmark Summary\n\n")
