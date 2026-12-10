@@ -59,6 +59,20 @@ Comprehensive evaluation across all 5 standard workloads and 8 policies formaliz
 
 ---
 
+## AI-Driven Policy Evolution (`POLICY=AI_GENERATED`)
+
+The repository includes an isolated AI policy evolution harness ([`scripts/evolve_policy.py`](scripts/evolve_policy.py)) that:
+1. Extracts **only** the existing replacement policies and benchmark metrics (never the full codebase) and sends them to an AI API (Gemini, OpenRouter, Mistral, or Grok).
+2. Writes the returned C policy into [`src/kernel/ai_policy.inc`](src/kernel/ai_policy.inc) without modifying any other kernel or user code.
+3. Builds xv6 with `POLICY=AI_GENERATED` (with automatic `-Wall -Werror` retry), runs `testswap` and all 5 benchmark workloads in headless QEMU, and logs prompts, responses, policy archives, and baseline comparisons in `ai-logs/` and `experiments/results/`.
+
+```bash
+cp .env.example .env   # Add GEMINI_API_KEY or OPENROUTER_API_KEY
+python3 scripts/evolve_policy.py --provider gemini
+```
+
+---
+
 ## 5. Repository Layout
 
 ```text

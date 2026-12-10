@@ -203,10 +203,16 @@ void swap_stats_reset(void) {
   release(&swap_stats_lock);
 }
 
+#if CURRENT_SWAP_POLICY == SWAP_POLICY_AI_GENERATED
+#include "ai_policy.inc"
+#endif
+
 // Background aging engine: periodic decay driven by timer interrupts.
 // Concurrency safe: no spinlocks or sleeplocks acquired, does not sleep.
 void swap_timer_age_tick(struct proc *p) {
-#if CURRENT_SWAP_POLICY == SWAP_POLICY_TIMER_AGING
+#if CURRENT_SWAP_POLICY == SWAP_POLICY_AI_GENERATED
+  ai_timer_age_tick(p);
+#elif CURRENT_SWAP_POLICY == SWAP_POLICY_TIMER_AGING
   if (p == 0 || p->state != RUNNING || p->pagetable == 0 || p->resident_count <= 0 || p->killed)
     return;
 
@@ -243,7 +249,9 @@ void swap_timer_age_tick(struct proc *p) {
 // Eviction policy: Select victim resident page from process p.
 // Returns victim virtual address on success, or 0 on failure.
 static uint64 select_victim_page(struct proc *p) {
-#if CURRENT_SWAP_POLICY == SWAP_POLICY_TIMER_AGING
+#if CURRENT_SWAP_POLICY == SWAP_POLICY_AI_GENERATED
+  return ai_select_victim_page(p);
+#elif CURRENT_SWAP_POLICY == SWAP_POLICY_TIMER_AGING
   if (p->resident_count <= 0)
     return 0;
 
