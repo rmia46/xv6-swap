@@ -37,3 +37,7 @@ scripts/tmp/
 core
 *.log
 vgcore.*
+
+# Environment / API keys
+.env
+
