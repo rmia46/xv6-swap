@@ -233,10 +233,10 @@ def read_optional_file(path: str) -> str:
 
 
 def load_baseline_totals() -> list[dict]:
-    """Load per-policy totals across all 5 workloads from benchmarks/processed/results.csv."""
+    """Load per-policy totals and per-workload metrics from benchmarks/processed/results.csv."""
     if not os.path.exists(RESULTS_CSV_PATH):
         return []
-    by_policy: dict[str, dict[str, int]] = {}
+    by_policy: dict[str, dict] = {}
     with open(RESULTS_CSV_PATH, "r", encoding="utf-8") as f:
         lines = [ln.strip().split(",") for ln in f if ln.strip()]
     if not lines or lines[0][0] != "policy":
@@ -246,13 +246,34 @@ def load_baseline_totals() -> list[dict]:
         if wl not in WORKLOADS:
             continue
         entry = by_policy.setdefault(
-            pol, {"faults": 0, "reads": 0, "writes": 0, "clean": 0, "scans": 0, "count": 0}
+            pol,
+            {
+                "faults": 0,
+                "reads": 0,
+                "writes": 0,
+                "clean": 0,
+                "scans": 0,
+                "count": 0,
+                "workloads": {},
+            },
         )
-        entry["faults"] += int(row[4])
-        entry["reads"] += int(row[6])
-        entry["writes"] += int(row[7])
-        entry["clean"] += int(row[8])
-        entry["scans"] += int(row[10])
+        wl_metrics = {
+            "ticks": int(row[2]),
+            "cycles": int(row[3]),
+            "faults": int(row[4]),
+            "swapin": int(row[5]),
+            "reads": int(row[6]),
+            "writes": int(row[7]),
+            "evict_clean": int(row[8]),
+            "evict_dirty": int(row[9]),
+            "scan_inspections": int(row[10]),
+        }
+        entry["faults"] += wl_metrics["faults"]
+        entry["reads"] += wl_metrics["reads"]
+        entry["writes"] += wl_metrics["writes"]
+        entry["clean"] += wl_metrics["evict_clean"]
+        entry["scans"] += wl_metrics["scan_inspections"]
+        entry["workloads"][wl] = wl_metrics
         entry["count"] += 1
     totals = []
     for pol, d in by_policy.items():
@@ -264,13 +285,88 @@ def load_baseline_totals() -> list[dict]:
                     "swap_io": d["reads"] + d["writes"],
                     "clean": d["clean"],
                     "scans": d["scans"],
+                    "workloads": d["workloads"],
                 }
             )
     totals.sort(key=lambda x: (x["swap_io"], x["faults"], x["scans"]))
     return totals
 
 
-def build_prompt() -> str:
+def score_tuple(entry: dict) -> tuple[int, int, int]:
+    """Lower is better: prioritize Swap I/O, then Faults, then Scan Inspections."""
+    return (entry["swap_io"], entry["faults"], entry["scans"])
+
+
+def summarize_bench_results(policy_name: str, bench_results: dict) -> dict:
+    """Aggregate per-workload median results into a baseline-compatible summary dict."""
+    tot_faults = sum(bench_results[w]["faults"] for w in WORKLOADS)
+    tot_reads = sum(bench_results[w]["reads"] for w in WORKLOADS)
+    tot_writes = sum(bench_results[w]["writes"] for w in WORKLOADS)
+    tot_clean = sum(bench_results[w]["evict_clean"] for w in WORKLOADS)
+    tot_scans = sum(bench_results[w]["scan_inspections"] for w in WORKLOADS)
+    return {
+        "policy": policy_name,
+        "faults": tot_faults,
+        "swap_io": tot_reads + tot_writes,
+        "clean": tot_clean,
+        "scans": tot_scans,
+        "workloads": bench_results,
+    }
+
+
+def format_attempt_feedback(
+    iteration: int,
+    policy_name: str,
+    hypothesis: str,
+    status: str,
+    candidate_summary: dict | None = None,
+    best_baseline: dict | None = None,
+    error_detail: str = "",
+) -> str:
+    """Format detailed feedback on an attempt for subsequent API iterations."""
+    lines = [
+        f"### Attempt {iteration}: `{policy_name}` — **{status}**",
+        f"- **Hypothesis**: {hypothesis}",
+    ]
+    if candidate_summary and best_baseline:
+        d_io = candidate_summary["swap_io"] - best_baseline["swap_io"]
+        d_f = candidate_summary["faults"] - best_baseline["faults"]
+        d_s = candidate_summary["scans"] - best_baseline["scans"]
+        lines.append(
+            f"- **Totals vs. Best (`{best_baseline['policy']}`)**: "
+            f"Swap I/O={candidate_summary['swap_io']} ({d_io:+d}), "
+            f"Faults={candidate_summary['faults']} ({d_f:+d}), "
+            f"Scans={candidate_summary['scans']} ({d_s:+d})"
+        )
+        cand_wls = candidate_summary.get("workloads", {})
+        best_wls = best_baseline.get("workloads", {})
+        if cand_wls and best_wls:
+            lines.append("")
+            lines.append("| Workload | Faults (Delta) | Swap I/O (Delta) | Scans (Delta) |")
+            lines.append("|---|---|---|---|")
+            for wl in WORKLOADS:
+                cw = cand_wls[wl]
+                bw = best_wls[wl]
+                c_io = cw["reads"] + cw["writes"]
+                b_io = bw["reads"] + bw["writes"]
+                lines.append(
+                    f"| `{wl}` | {cw['faults']} ({cw['faults'] - bw['faults']:+d}) | "
+                    f"{c_io} ({c_io - b_io:+d}) | "
+                    f"{cw['scan_inspections']} ({cw['scan_inspections'] - bw['scan_inspections']:+d}) |"
+                )
+        lines.append(
+            "- **Instruction**: This policy performed WORSE than the current best baseline and was REJECTED. "
+            "Do NOT repeat this design; diagnose which workloads regressed above and propose a different mechanism."
+        )
+    elif error_detail:
+        lines.append(f"- **Failure Detail**:\n```\n{error_detail[-1200:]}\n```")
+    return "\n".join(lines)
+
+
+def build_prompt(
+    best_baseline: dict | None = None,
+    attempt_history: list[str] | None = None,
+) -> str:
     baseline_policies = extract_policies_from_swap_c()
     evolved_policies = extract_evolved_policies()
     benchmark_summary = read_optional_file(SUMMARY_MD_PATH)
@@ -279,7 +375,7 @@ def build_prompt() -> str:
     parts = [
         "You are an OS kernel researcher optimizing page replacement in xv6-riscv (`MAX_PHY_PAGES = 16`, `NUM_PAGES = 32` in benchmarks).",
         "Below are ALL existing page replacement policies in the system and their benchmark results across 5 workloads (`sequential`, `locality`, `matrix`, `dirty_stress`, `phase_change`).",
-        "Your goal: design a NEW, BETTER page replacement policy that minimizes total page faults and total swap I/O (reads + writes) across all 5 workloads, while keeping scan inspections reasonable and passing all correctness tests (including preferring clean evictions over dirty when appropriate).",
+        "Your goal: design a NEW, BETTER page replacement policy that strictly beats the current best baseline in total Swap I/O (reads + writes) and total page faults across all 5 workloads, while keeping scan inspections reasonable and passing all correctness tests (including preferring clean evictions over dirty when appropriate).",
         "",
         POLICY_INTERFACE_CONTRACT,
         "",
@@ -293,8 +389,30 @@ def build_prompt() -> str:
     if benchmark_summary:
         parts.extend(["", "## Benchmark Results of Existing Policies", benchmark_summary])
 
+    if best_baseline:
+        parts.extend(
+            [
+                "",
+                "## Current Best Baseline to Beat",
+                f"- **Policy**: `{best_baseline['policy']}`",
+                f"- **Total Swap I/O**: `{best_baseline['swap_io']}` | **Total Faults**: `{best_baseline['faults']}` | **Total Scans**: `{best_baseline['scans']}`",
+            ]
+        )
+
     if evolution_log:
         parts.extend(["", "## Previous AI Evolution Notes", evolution_log])
+
+    if attempt_history:
+        parts.extend(
+            [
+                "",
+                "## Feedback From Recent Attempts in This Run (IMPORTANT)",
+                "The following candidate(s) were just tested. Any REJECTED or FAILED candidate was reverted and did NOT replace the baseline.",
+                "Use the per-workload regression details below to try a genuinely different, better-performing approach:",
+                "",
+                "\n\n".join(attempt_history),
+            ]
+        )
 
     parts.extend(
         [
@@ -646,6 +764,8 @@ def record_notes(
     test_ok: bool,
     test_log: str,
     bench_results: dict | None,
+    status_label: str = "",
+    best_baseline: dict | None = None,
 ) -> dict:
     for d in (PROMPTS_DIR, RESPONSES_DIR, POLICIES_ARCHIVE_DIR, EXP_RESULTS_DIR):
         os.makedirs(d, exist_ok=True)
@@ -677,7 +797,10 @@ def record_notes(
         f.write(f"- **Date**: {timestamp}\n")
         f.write(f"- **Provider / Model**: {provider} / `{model}`\n")
         f.write(f"- **Build Status**: {'PASS' if build_ok else 'FAIL'}\n")
-        f.write(f"- **Correctness (`testswap`)**: {'PASS' if test_ok else 'FAIL'}\n\n")
+        f.write(f"- **Correctness (`testswap`)**: {'PASS' if test_ok else 'FAIL'}\n")
+        if status_label:
+            f.write(f"- **Selection Outcome**: **{status_label}**\n")
+        f.write("\n")
         f.write(f"## Hypothesis\n{parsed['hypothesis']}\n\n")
 
         if not build_ok:
@@ -709,15 +832,15 @@ def record_notes(
             )
 
             baselines = load_baseline_totals()
-            if baselines:
+            ref_best = best_baseline or (baselines[0] if baselines else None)
+            if ref_best:
                 tot_io = tot_reads + tot_writes
-                best = baselines[0]
-                diff_f = tot_faults - best["faults"]
-                diff_io = tot_io - best["swap_io"]
+                diff_f = tot_faults - ref_best["faults"]
+                diff_io = tot_io - ref_best["swap_io"]
                 f.write("\n## Comparison vs. Previous Best Policies\n\n")
                 f.write(
-                    f"Best baseline: **{best['policy']}** (Faults=`{best['faults']}`, Swap I/O=`{best['swap_io']}`).  \n"
-                    f"Delta vs. `{best['policy']}`: Faults=`{diff_f:+d}`, Swap I/O=`{diff_io:+d}`.\n\n"
+                    f"Best baseline: **{ref_best['policy']}** (Faults=`{ref_best['faults']}`, Swap I/O=`{ref_best['swap_io']}`).  \n"
+                    f"Delta vs. `{ref_best['policy']}`: Faults=`{diff_f:+d}`, Swap I/O=`{diff_io:+d}`.\n\n"
                 )
                 f.write("| Policy | Total Faults | Total Swap I/O | Clean Evicts | Total Scans |\n")
                 f.write("|---|---|---|---|---|\n")
@@ -746,6 +869,8 @@ def record_notes(
     )
     tot_s = sum(bench_results[w]["scan_inspections"] for w in WORKLOADS) if bench_results else "-"
     hyp_short = parsed["hypothesis"].replace("\n", " ").replace("|", "/")[:140]
+    if status_label:
+        hyp_short = f"[{status_label}] {hyp_short}"[:140]
     with open(EVOLUTION_LOG_PATH, "a", encoding="utf-8") as f:
         f.write(
             f"| {seq_id:03d} | `{parsed['policy_name']}` | {provider} (`{model}`) | "
@@ -800,15 +925,28 @@ def main() -> int:
         help="Number of trials per benchmark workload (default: 3).",
     )
     parser.add_argument(
+        "--iterations",
+        type=int,
+        default=1,
+        help="Number of API -> build -> benchmark iterations to run in a loop (default: 1).",
+    )
+    parser.add_argument(
+        "--stop-on-accept",
+        action="store_true",
+        help="Stop early as soon as a candidate beats the current best baseline.",
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Print the prompt that would be sent (verifying only policies are included) and exit.",
     )
     args = parser.parse_args()
 
-    prompt = build_prompt()
+    baselines = load_baseline_totals()
+    best_baseline = baselines[0] if baselines else None
+
     if args.dry_run:
-        print(prompt)
+        print(build_prompt(best_baseline=best_baseline))
         return 0
 
     gemini_key = os.environ.get("GEMINI_API_KEY", "").strip()
@@ -867,75 +1005,166 @@ def main() -> int:
         model = args.model or os.environ.get("GROK_MODEL", "grok-3")
         print(f"[*] Requesting new policy from Grok ({model})...")
 
-    raw_response = call_provider(provider, model, prompt, api_key)
-    parsed = parse_ai_response(raw_response)
-    clean_code = sanitize_policy_code(parsed["code"])
-    parsed["code"] = clean_code
-
-    print(f"[+] Received policy: {parsed['policy_name']}")
-    print(f"[+] Hypothesis: {parsed['hypothesis']}")
-
     with open(AI_POLICY_PATH, "r", encoding="utf-8") as f:
-        previous_ai_policy = f.read()
+        best_ai_policy_code = f.read()
 
-    max_build_attempts = 3
-    build_ok = False
-    build_log = ""
-    for attempt in range(1, max_build_attempts + 1):
-        with open(AI_POLICY_PATH, "w", encoding="utf-8") as f:
-            f.write(parsed["code"])
+    attempt_history: list[str] = []
+    any_accepted = False
+    last_build_ok = False
+    last_test_ok = False
+    total_iterations = max(1, args.iterations)
 
-        print(f"[*] Building xv6 with POLICY=AI_GENERATED (attempt {attempt}/{max_build_attempts})...")
-        build_ok, build_log = build_xv6_ai()
-        if build_ok:
-            break
-        if attempt < max_build_attempts:
-            print("[!] Build failed; sending compiler error back to AI for auto-fix...")
-            fix_prompt = build_fix_prompt(parsed["code"], build_log)
-            raw_response = call_provider(provider, model, fix_prompt, api_key)
-            parsed = parse_ai_response(raw_response)
-            parsed["code"] = sanitize_policy_code(parsed["code"])
+    for iteration in range(1, total_iterations + 1):
+        print(f"\n=== Evolution Iteration {iteration}/{total_iterations} ===")
+        if best_baseline:
+            print(
+                f"[*] Current best baseline: {best_baseline['policy']} "
+                f"(Swap I/O={best_baseline['swap_io']}, Faults={best_baseline['faults']}, "
+                f"Scans={best_baseline['scans']})"
+            )
 
-    test_ok = False
-    test_log = ""
-    bench_results = None
+        prompt = build_prompt(best_baseline=best_baseline, attempt_history=attempt_history)
+        raw_response = call_provider(provider, model, prompt, api_key)
+        parsed = parse_ai_response(raw_response)
+        parsed["code"] = sanitize_policy_code(parsed["code"])
 
-    if not build_ok:
-        print("[!] Build FAILED. Restoring previous ai_policy.inc and logging failure.")
-        with open(AI_POLICY_PATH, "w", encoding="utf-8") as f:
-            f.write(previous_ai_policy)
-    else:
-        print("[+] Build succeeded. Running correctness tests (testswap)...")
-        test_ok, test_log = run_correctness_tests()
-        if not test_ok:
-            print("[!] testswap FAILED. Logging failure.")
+        print(f"[+] Received policy: {parsed['policy_name']}")
+        print(f"[+] Hypothesis: {parsed['hypothesis']}")
+
+        max_build_attempts = 3
+        build_ok = False
+        build_log = ""
+        for attempt in range(1, max_build_attempts + 1):
+            with open(AI_POLICY_PATH, "w", encoding="utf-8") as f:
+                f.write(parsed["code"])
+
+            print(f"[*] Building xv6 with POLICY=AI_GENERATED (attempt {attempt}/{max_build_attempts})...")
+            build_ok, build_log = build_xv6_ai()
+            if build_ok:
+                break
+            if attempt < max_build_attempts:
+                print("[!] Build failed; sending compiler error back to AI for auto-fix...")
+                fix_prompt = build_fix_prompt(parsed["code"], build_log)
+                raw_response = call_provider(provider, model, fix_prompt, api_key)
+                parsed = parse_ai_response(raw_response)
+                parsed["code"] = sanitize_policy_code(parsed["code"])
+
+        test_ok = False
+        test_log = ""
+        bench_results = None
+        status_label = "FAIL (BUILD)"
+        candidate_summary = None
+
+        if not build_ok:
+            print("[!] Build FAILED. Reverting ai_policy.inc to current best baseline.")
+            with open(AI_POLICY_PATH, "w", encoding="utf-8") as f:
+                f.write(best_ai_policy_code)
+            attempt_history.append(
+                format_attempt_feedback(
+                    iteration=iteration,
+                    policy_name=parsed["policy_name"],
+                    hypothesis=parsed["hypothesis"],
+                    status=status_label,
+                    error_detail=build_log,
+                )
+            )
         else:
-            print("[+] testswap PASSED! Running benchmark workloads...")
-            bench_results = run_benchmarks(slugify(parsed["policy_name"]), args.trials)
+            print("[+] Build succeeded. Running correctness tests (testswap)...")
+            test_ok, test_log = run_correctness_tests()
+            if not test_ok:
+                status_label = "FAIL (TESTSWAP)"
+                print("[!] testswap FAILED. Reverting ai_policy.inc to current best baseline.")
+                with open(AI_POLICY_PATH, "w", encoding="utf-8") as f:
+                    f.write(best_ai_policy_code)
+                attempt_history.append(
+                    format_attempt_feedback(
+                        iteration=iteration,
+                        policy_name=parsed["policy_name"],
+                        hypothesis=parsed["hypothesis"],
+                        status=status_label,
+                        error_detail=test_log,
+                    )
+                )
+            else:
+                print("[+] testswap PASSED! Running benchmark workloads...")
+                bench_results = run_benchmarks(slugify(parsed["policy_name"]), args.trials)
+                candidate_summary = summarize_bench_results(parsed["policy_name"], bench_results)
 
-    seq_id = get_next_sequence_id()
-    paths = record_notes(
-        seq_id=seq_id,
-        provider=provider,
-        model=model,
-        prompt=prompt,
-        raw_response=raw_response,
-        parsed=parsed,
-        build_ok=build_ok,
-        build_log=build_log,
-        test_ok=test_ok,
-        test_log=test_log,
-        bench_results=bench_results,
-    )
+                is_better = best_baseline is None or (
+                    score_tuple(candidate_summary) < score_tuple(best_baseline)
+                )
+                if is_better:
+                    status_label = "ACCEPTED (NEW BEST)"
+                    any_accepted = True
+                    print(
+                        f"[+] {parsed['policy_name']} BEAT the baseline! "
+                        f"Swap I/O={candidate_summary['swap_io']}, "
+                        f"Faults={candidate_summary['faults']}, "
+                        f"Scans={candidate_summary['scans']}. Updating baseline."
+                    )
+                    best_ai_policy_code = parsed["code"]
+                    best_baseline = candidate_summary
+                    attempt_history.append(
+                        format_attempt_feedback(
+                            iteration=iteration,
+                            policy_name=parsed["policy_name"],
+                            hypothesis=parsed["hypothesis"],
+                            status=status_label,
+                        )
+                    )
+                else:
+                    status_label = "REJECTED (WORSE)"
+                    print(
+                        f"[-] {parsed['policy_name']} performed WORSE than {best_baseline['policy']} "
+                        f"(Swap I/O={candidate_summary['swap_io']} vs {best_baseline['swap_io']}, "
+                        f"Faults={candidate_summary['faults']} vs {best_baseline['faults']}). "
+                        f"Reverting ai_policy.inc and recording feedback for next attempt."
+                    )
+                    with open(AI_POLICY_PATH, "w", encoding="utf-8") as f:
+                        f.write(best_ai_policy_code)
+                    attempt_history.append(
+                        format_attempt_feedback(
+                            iteration=iteration,
+                            policy_name=parsed["policy_name"],
+                            hypothesis=parsed["hypothesis"],
+                            status=status_label,
+                            candidate_summary=candidate_summary,
+                            best_baseline=best_baseline,
+                        )
+                    )
 
-    print("\n[+] Automation complete! Notes saved:")
-    print(f"    - Prompt:     {paths['prompt_path']}")
-    print(f"    - Response:   {paths['resp_path']}")
-    print(f"    - Policy:     {paths['pol_path']}")
-    print(f"    - Experiment: {paths['exp_path']}")
-    print(f"    - Log:        {EVOLUTION_LOG_PATH}")
+        seq_id = get_next_sequence_id()
+        paths = record_notes(
+            seq_id=seq_id,
+            provider=provider,
+            model=model,
+            prompt=prompt,
+            raw_response=raw_response,
+            parsed=parsed,
+            build_ok=build_ok,
+            build_log=build_log,
+            test_ok=test_ok,
+            test_log=test_log,
+            bench_results=bench_results,
+            status_label=status_label,
+            best_baseline=best_baseline,
+        )
 
-    return 0 if (build_ok and test_ok) else 1
+        print(f"\n[+] Iteration {iteration} ({status_label}) logged:")
+        print(f"    - Prompt:     {paths['prompt_path']}")
+        print(f"    - Response:   {paths['resp_path']}")
+        print(f"    - Policy:     {paths['pol_path']}")
+        print(f"    - Experiment: {paths['exp_path']}")
+        print(f"    - Log:        {EVOLUTION_LOG_PATH}")
+
+        last_build_ok = build_ok
+        last_test_ok = test_ok
+
+        if args.stop_on_accept and status_label == "ACCEPTED (NEW BEST)":
+            print("[+] --stop-on-accept triggered. Stopping loop.")
+            break
+
+    return 0 if (any_accepted or (last_build_ok and last_test_ok)) else 1
 
 
 if __name__ == "__main__":
