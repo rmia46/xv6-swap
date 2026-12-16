@@ -59,6 +59,41 @@ Comprehensive evaluation across all 5 standard workloads and 8 policies formaliz
 
 ---
 
+## AI-Driven Policy Evolution (`POLICY=AI_GENERATED`)
+
+The repository includes an isolated AI policy evolution harness ([`scripts/evolve_policy.py`](scripts/evolve_policy.py)) that:
+1. Extracts **only** the existing replacement policies and benchmark metrics (never the full codebase) and sends them to an AI API (Gemini, OpenRouter, Mistral, or Grok).
+2. Writes the returned C policy into [`src/kernel/ai_policy.inc`](src/kernel/ai_policy.inc) without modifying any other kernel or user code.
+3. Builds xv6 with `POLICY=AI_GENERATED` (with automatic `-Wall -Werror` retry), runs `testswap` and all 5 benchmark workloads in headless QEMU, and logs prompts, responses, policy archives, and baseline comparisons in `ai-logs/` and `experiments/results/`.
+
+```bash
+cp .env.example .env   # Add GEMINI_API_KEY or OPENROUTER_API_KEY
+python3 scripts/evolve_policy.py --provider gemini
+```
+
+---
+
+## Testing & 1 GB RAM Configuration (`MEM=1G`)
+
+`POLICY` defaults to `ADAPTIVE_CLOCK` in `src/Makefile` and can be combined with `MEM=1G`:
+
+- **Correctness tests (`testswap`, 128 MB RAM)**:
+  ```bash
+  make -C src clean && make -C src POLICY=ADAPTIVE_CLOCK -j4 && make -C src fs.img
+  make -C src qemu   # run: testswap
+  ```
+- **1 GB RAM tests (`test1g`, `MEM=1G`)**:
+  ```bash
+  make -C src clean && make -C src POLICY=AI_GENERATED MEM=1G -j4 && make -C src POLICY=AI_GENERATED MEM=1G fs.img
+  make -C src POLICY=AI_GENERATED MEM=1G qemu   # run: test1g
+  ```
+- **Full 8-policy benchmark suite**:
+  ```bash
+  python3 benchmarks/scripts/run_benchmarks.py
+  ```
+
+---
+
 ## 5. Repository Layout
 
 ```text

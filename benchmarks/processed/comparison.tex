@@ -1,0 +1,116 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[margin=0.8in]{geometry}
+\usepackage{pgfplots}
+\usepackage{booktabs}
+\usepackage{xcolor}
+\pgfplotsset{compat=1.18}
+
+\title{xv6 Page Replacement Policies: Benchmark Comparison (128M vs 1G)}
+\author{Automated Benchmark Suite}
+\date{2026-12-10}
+
+\begin{document}
+\maketitle
+
+\section*{Overview}
+This document presents a graphical comparison of all 9 page replacement policies evaluated across 5 workloads (\texttt{sequential}, \texttt{locality}, \texttt{matrix}, \texttt{dirty\_stress}, \texttt{phase\_change}) with 3 trials per configuration (median reported).
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+    ybar,
+    width=0.95\textwidth,
+    height=7.5cm,
+    bar width=8pt,
+    ylabel={Total Page Faults (Sum of 5 Workloads)},
+    symbolic x coords={FIFO,CLOCK,ENHANCED\_CLOCK,ADAPTIVE\_CLOCK,CAR\_2Q,FREQ\_AGING,DYNAMIC\_BIAS,TIMER\_AGING,ADAPTIVE\_CAR\_2Q},
+    xtick=data,
+    x tick label style={rotate=30,anchor=east,font=\small},
+    ymin=0,
+    ymax=600,
+    legend style={at={(0.5,1.05)},anchor=south,legend columns=-1},
+    nodes near coords,
+    every node near coord/.append style={font=\tiny,rotate=90,anchor=west},
+    grid=major,
+    ymajorgrids=true,
+    grid style=dashed,
+]
+\addplot[fill=blue!60] coordinates {
+    (FIFO,530)
+    (CLOCK,517)
+    (ENHANCED\_CLOCK,519)
+    (ADAPTIVE\_CLOCK,474)
+    (CAR\_2Q,467)
+    (FREQ\_AGING,474)
+    (DYNAMIC\_BIAS,472)
+    (TIMER\_AGING,474)
+    (ADAPTIVE\_CAR\_2Q,530)
+};
+\addplot[fill=orange!70] coordinates {
+    (FIFO,530)
+    (CLOCK,517)
+    (ENHANCED\_CLOCK,519)
+    (ADAPTIVE\_CLOCK,474)
+    (CAR\_2Q,467)
+    (FREQ\_AGING,474)
+    (DYNAMIC\_BIAS,475)
+    (TIMER\_AGING,474)
+    (ADAPTIVE\_CAR\_2Q,529)
+};
+\legend{128M RAM, 1G RAM}
+\end{axis}
+\end{tikzpicture}
+\caption{Total page faults across all 5 workloads for 128M and 1G RAM configurations.}
+\end{figure}
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+    ybar,
+    width=0.95\textwidth,
+    height=7.5cm,
+    bar width=8pt,
+    ylabel={Total Scan Inspections (Sum of 5 Workloads)},
+    symbolic x coords={FIFO,CLOCK,ENHANCED\_CLOCK,ADAPTIVE\_CLOCK,CAR\_2Q,FREQ\_AGING,DYNAMIC\_BIAS,TIMER\_AGING,ADAPTIVE\_CAR\_2Q},
+    xtick=data,
+    x tick label style={rotate=30,anchor=east,font=\small},
+    ymin=0,
+    ymax=9500,
+    legend style={at={(0.5,1.05)},anchor=south,legend columns=-1},
+    nodes near coords,
+    every node near coord/.append style={font=\tiny,rotate=90,anchor=west},
+    grid=major,
+    ymajorgrids=true,
+    grid style=dashed,
+]
+\addplot[fill=teal!60] coordinates {
+    (FIFO,530)
+    (CLOCK,1108)
+    (ENHANCED\_CLOCK,8132)
+    (ADAPTIVE\_CLOCK,7584)
+    (CAR\_2Q,4335)
+    (FREQ\_AGING,7584)
+    (DYNAMIC\_BIAS,7552)
+    (TIMER\_AGING,7584)
+    (ADAPTIVE\_CAR\_2Q,8480)
+};
+\addplot[fill=purple!60] coordinates {
+    (FIFO,530)
+    (CLOCK,1108)
+    (ENHANCED\_CLOCK,8132)
+    (ADAPTIVE\_CLOCK,7584)
+    (CAR\_2Q,4335)
+    (FREQ\_AGING,7584)
+    (DYNAMIC\_BIAS,7600)
+    (TIMER\_AGING,7584)
+    (ADAPTIVE\_CAR\_2Q,8464)
+};
+\legend{128M RAM, 1G RAM}
+\end{axis}
+\end{tikzpicture}
+\caption{Total scan inspections across all 5 workloads for 128M and 1G RAM configurations.}
+\end{figure}
+
+\end{document}
