@@ -1,115 +1,161 @@
-// Hand-crafted AI-evolved policy: Adaptive Clean-First CAR-2Q
-// Combines CAR_2Q's T1/T2 scan resistance with clean-first victim selection
-// and lightweight timer-driven aging for fast phase-change adaptation.
-
-#define AI_TARGET_T2 10
+// BCAR-Freq: Bounded-Scan Frequency-Guarded CAR (AI_GENERATED Final Policy)
+// Combines:
+// 1. Proportional T2 target (3/4 of resident_count) for cross-scale universality
+// 2. Bounded Step-2 (T2) scan: stops after t2_count/2 + 1 inspections once a dirty fallback is found
+// 3. Clean-only T2 frequency guard (ref_frequency up to 2) so hot clean pages survive 1 cold sweep
+// 4. Batched sfence_vma() once per eviction instead of per inspected PTE
 
 static void ai_timer_age_tick(struct proc *p) {
-  if (p == 0 || p->state != RUNNING || p->pagetable == 0 ||
-      p->resident_count <= 0 || p->killed)
-    return;
-
-  int count = p->resident_count;
-  if (count > MAX_PHY_PAGES)
-    count = MAX_PHY_PAGES;
-
-  int cleared_any = 0;
-  for (int i = 0; i < count; i++) {
-    uint64 va = p->resident_pages[i];
-    if (va == 0 || va >= MAXVA)
-      continue;
-    pte_t *pte = walk(p->pagetable, va, 0);
-    if (pte == 0 || !(*pte & PTE_V) || !(*pte & PTE_U))
-      continue;
-    uint8 accessed = (*pte & PTE_A) ? 1 : 0;
-    p->access_history[i] = (p->access_history[i] >> 1) | (accessed << 7);
-    if (accessed) {
-      *pte &= ~PTE_A;
-      cleared_any = 1;
-    }
-  }
-  if (cleared_any)
-    sfence_vma();
+  (void)p;
 }
 
 static uint64 ai_select_victim_page(struct proc *p) {
   if (p->resident_count <= 0)
     return 0;
 
+  int target_t2 = (p->resident_count * 3) / 4;
+  if (target_t2 < 1 && p->resident_count > 1)
+    target_t2 = 1;
+
+
   int t2_count = 0;
   for (int i = 0; i < p->resident_count; i++) {
     if (p->is_protected[i])
       t2_count++;
   }
+  int t1_count = p->resident_count - t2_count;
 
+  int victim_idx = -1;
+  int fallback_dirty_idx = -1;
   int sfence_needed = 0;
-  int best_idx = -1;
-  uint32 best_score = 0xFFFFFFFF;
 
-  // Single-pass scan over resident pages starting at clock_hand:
-  // - Promote referenced T1 pages to T2 (up to AI_TARGET_T2)
-  // - Demote stale T2 pages if T2 is over target
-  // - Score unreferenced candidates: prefer T1 over T2, clean over dirty, low history
-  for (int i = 0; i < p->resident_count; i++) {
-    int idx = (p->clock_hand + i) % p->resident_count;
-    uint64 va = p->resident_pages[idx];
+  // Step 1: If T1 is non-empty and T2 < target_t2, sweep T1
+  if (t1_count > 0 && t2_count < target_t2) {
+    int attempts = 0;
+    int max_attempts = 2 * p->resident_count + 1;
+    while (attempts < max_attempts && victim_idx < 0) {
+      int idx = p->clock_hand;
+      p->clock_hand = (p->clock_hand + 1) % p->resident_count;
+      attempts++;
+      if (p->is_protected[idx])
+        continue;
 
-    acquire(&swap_stats_lock);
-    swap_stats.scan_inspections++;
-    release(&swap_stats_lock);
+      acquire(&swap_stats_lock);
+      swap_stats.scan_inspections++;
+      release(&swap_stats_lock);
 
-    pte_t *pte = walk(p->pagetable, va, 0);
-    if (pte == 0 || !(*pte & PTE_V)) {
-      if (sfence_needed)
-        sfence_vma();
-      p->clock_hand = (idx + 1) % p->resident_count;
-      fifo_remove(p, va);
-      return va;
-    }
-
-    int a = (*pte & PTE_A) ? 1 : 0;
-    int d = (*pte & PTE_D) ? 1 : 0;
-
-    if (a) {
-      *pte &= ~PTE_A;
-      sfence_needed = 1;
-      p->access_history[idx] = (p->access_history[idx] >> 1) | 0x80;
-      if (p->ref_frequency[idx] < 15)
-        p->ref_frequency[idx]++;
-      if (!p->is_protected[idx] && t2_count < AI_TARGET_T2) {
-        p->is_protected[idx] = 1;
-        t2_count++;
+      uint64 va = p->resident_pages[idx];
+      pte_t *pte = walk(p->pagetable, va, 0);
+      if (pte == 0 || !(*pte & PTE_V)) {
+        victim_idx = idx;
+        break;
       }
-    } else {
-      p->access_history[idx] >>= 1;
-      if (p->is_protected[idx] && t2_count > AI_TARGET_T2) {
-        p->is_protected[idx] = 0;
-        t2_count--;
+
+      if (*pte & PTE_A) {
+        *pte &= ~PTE_A;
+        sfence_needed = 1;
+        int should_promote = 0;
+        if (*pte & PTE_D) {
+          should_promote = 1;
+        } else {
+          p->ref_frequency[idx]++;
+          if (p->ref_frequency[idx] >= 2)
+            should_promote = 1;
+        }
+        if (should_promote) {
+          p->is_protected[idx] = 1;
+          p->ref_frequency[idx] = (*pte & PTE_D) ? 0 : 1;
+          t2_count++;
+          t1_count--;
+          if (t2_count >= target_t2 || t1_count == 0)
+            break;
+        }
+        continue;
+      }
+
+      if (!(*pte & PTE_D)) {
+        victim_idx = idx;
+        break;
+      } else if (fallback_dirty_idx < 0) {
+        fallback_dirty_idx = idx;
+      }
+
+      if (attempts >= p->resident_count && fallback_dirty_idx >= 0) {
+        victim_idx = fallback_dirty_idx;
+        break;
       }
     }
-
-    uint32 score = (uint32)p->access_history[idx];
-    if (p->is_protected[idx])
-      score += 128;
-    if (d)
-      score += 32;
-    if (a)
-      score += 64;
-
-    if (score < best_score) {
-      best_score = score;
-      best_idx = idx;
-    }
+    if (victim_idx < 0 && fallback_dirty_idx >= 0)
+      victim_idx = fallback_dirty_idx;
   }
+
+  // Step 2: Bounded T2 sweep with clean-only frequency guard
+  if (victim_idx < 0) {
+    int fallback_dirty_t2 = -1;
+    int t2_inspected = 0;
+    int t2_limit = (t2_count > 2) ? (t2_count / 2 + 1) : 1;
+    int attempts = 0;
+    int max_attempts = 2 * p->resident_count + 1;
+
+    while (attempts < max_attempts && victim_idx < 0) {
+      int idx = p->clock_hand;
+      p->clock_hand = (p->clock_hand + 1) % p->resident_count;
+      attempts++;
+      if (!p->is_protected[idx])
+        continue;
+
+      acquire(&swap_stats_lock);
+      swap_stats.scan_inspections++;
+      release(&swap_stats_lock);
+      t2_inspected++;
+
+      uint64 va = p->resident_pages[idx];
+      pte_t *pte = walk(p->pagetable, va, 0);
+      if (pte == 0 || !(*pte & PTE_V)) {
+        victim_idx = idx;
+        break;
+      }
+
+      if (*pte & PTE_A) {
+        *pte &= ~PTE_A;
+        sfence_needed = 1;
+        if (!(*pte & PTE_D) && p->ref_frequency[idx] < 2)
+          p->ref_frequency[idx]++;
+      } else if (!(*pte & PTE_D) && p->ref_frequency[idx] > 0 &&
+                 attempts < p->resident_count) {
+        p->ref_frequency[idx]--;
+      } else {
+        p->is_protected[idx] = 0;
+        p->ref_frequency[idx] = 0;
+        t2_count--;
+        t1_count++;
+        if (!(*pte & PTE_D)) {
+          victim_idx = idx;
+          break;
+        } else if (fallback_dirty_t2 < 0) {
+          fallback_dirty_t2 = idx;
+        }
+      }
+
+      if (t2_inspected >= t2_limit && fallback_dirty_t2 >= 0) {
+        victim_idx = fallback_dirty_t2;
+        break;
+      }
+    }
+    if (victim_idx < 0 && fallback_dirty_t2 >= 0)
+      victim_idx = fallback_dirty_t2;
+  }
+
+  // Step 3: Absolute fallback
+  if (victim_idx < 0)
+    victim_idx = p->clock_hand % p->resident_count;
 
   if (sfence_needed)
     sfence_vma();
 
-  if (best_idx < 0)
-    best_idx = p->clock_hand % p->resident_count;
-
-  uint64 victim_va = p->resident_pages[best_idx];
-  p->clock_hand = (best_idx + 1) % p->resident_count;
+  uint64 victim_va = p->resident_pages[victim_idx];
+  p->clock_hand =
+      victim_idx % (p->resident_count > 1 ? (p->resident_count - 1) : 1);
   fifo_remove(p, victim_va);
   return victim_va;
 }
